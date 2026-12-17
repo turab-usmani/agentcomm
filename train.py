@@ -480,6 +480,11 @@ def train_interface(args: argparse.Namespace) -> Path:
 
             if accum_count == grad_accum:
                 scaler.unscale_(optimizer)
+                if args.smoke and global_step == 0:
+                    enc_gnorm = sum(p.grad.float().norm().item() for p in interface.encoder.parameters() if p.grad is not None)
+                    dec_gnorm = sum(p.grad.float().norm().item() for p in interface.decoder.parameters() if p.grad is not None)
+                    print(f"[Smoke Grad Check] encoder_grad_norm={enc_gnorm:.4f} | decoder_grad_norm={dec_gnorm:.4f}")
+                    assert enc_gnorm > 0.0 and dec_gnorm > 0.0, "Zero gradients detected in encoder/decoder!"
                 torch.nn.utils.clip_grad_norm_(interface.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()

@@ -41,5 +41,15 @@ Every gate decision (**GO / FIX / PIVOT / STOP**) and plan deviation is recorded
 
 ---
 
-## Gate 1 (Hard ICML Deadline: Dec 19, 2026)
-*Pending Stage 1 results.*
+## 2026-12-17 — Gate 1 (Attempt 1, Variant A): **FIX**
+
+- **Decision:** **FIX** (still within the ≤6 T4-eq h Gate 1 fix budget and ahead of the **Hard Dec 19, 2026** ICML deadline).
+- **Numeric justification (criterion: `NormGain >= 0.5` AND `X1 Gap >= 10 pts` on T1 & T2):**
+  - Variant A (`M=16, last`, 3 epochs, `lr=1e-4`, `SepW=0.0`) achieved:
+    - T1: `t1_N4` `EM = 9.4%` (`NormGain = 0.079`, `X1 Gap = +7.0 pts`); `t1_N8` `5.4%` (`+2.8 pts`); `t1_N16` `4.4%` (`+1.6 pts`). Real content signal is flowing, confirming pipeline integrity, but shallow input-only soft tokens under-converge.
+    - T2: `EM = 0.8–2.5%` (`NormGain <= 0.008`, `X1 Gap <= +1.3 pts`, `NumRec = 13.6–16.0%`), exhibiting the classic *LatentCommBench* ignored-message failure mode.
+- **Planned Fix (per Section 3.3 & Section 6):**
+  1. Switch to **Decoder Variant B (Deep Soft-KV Injection across all 28 layers)** — 1-hop gradient path to every attention layer.
+  2. Enable **Anti-Ignore Separation Loss (`--sep-loss-weight 0.2`)** so the receiver cannot ignore sample-specific latents.
+  3. Increase optimization budget for prefix/KV tuning: `lr = 3e-4`, `5 epochs` on T1 (~30 min on L4) and `8 epochs` on T2 (~45 min on L4).
+- **Hard Deadline Rule:** Re-evaluate Gate 1 immediately after Variant B + $\mathcal{L}_{\text{sep}}$ results. If `NormGain >= 0.5` and `X1 Gap >= 10 pts` are not reached by **Dec 19, 2026**, pivot primary target to ICLR 2027 Workshop (Feb 1 AoE).

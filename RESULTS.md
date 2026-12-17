@@ -45,7 +45,24 @@ No numbers are ever invented or assumed; entries are populated strictly from Col
 ---
 
 ## Stage 1 — Continuous Upper Bound (`C3`, `X1`, `X2`)
-*Pending Gate 0.*
+
+### Attempt 1: Decoder Variant A (Soft-Token Injection, 3 epochs, `lr=1e-4`, `SepW=0.0`)
+*Date: 2026-12-17 | GPU: L4 (`bfloat16`) | `Qwen/Qwen3-1.7B -> Qwen/Qwen3-1.7B`*
+
+| Task | Cond | M | Layer | Dec | SepW | N | EM (%) | 95% CI | NormGain | X1 Gap (pt) | NumRec (%) | NormRatio | s/step | ex/s | GPU |
+|---|---|---:|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
+| `t2` | `C3` | 16 | `last` | A | 0.0 | 750 | 1.6 | [0.8, 2.5] | -0.006 | -0.3 | 16.0 | 1.04 | 1.38 | 3.0 | L4 |
+| `t2` | `C3` | 16 | `two_thirds` | A | 0.0 | 750 | 0.8 | [0.3, 1.5] | -0.018 | -0.3 | 13.7 | 1.06 | 1.39 | 3.0 | L4 |
+| `t2` | `C3` | 4 | `last` | A | 0.0 | 750 | 2.0 | [1.1, 3.1] | 0.000 | +0.3 | 14.1 | 1.04 | 1.31 | 3.0 | L4 |
+| `t2` | `C3` | 4 | `two_thirds` | A | 0.0 | 750 | 2.5 | [1.5, 3.6] | 0.008 | +1.3 | 13.6 | 1.04 | 1.31 | 3.0 | L4 |
+| `t1_N4` | `C3` | 16 | `last` | A | 0.0 | 500 | 9.4 | [6.8, 12.0] | 0.079 | +7.0 | - | 1.08 | 0.37 | 101.2 | L4 |
+| `t1_N8` | `C3` | 16 | `last` | A | 0.0 | 500 | 5.4 | [3.6, 7.6] | 0.032 | +2.8 | - | 1.08 | 0.37 | 110.4 | L4 |
+| `t1_N16` | `C3` | 16 | `last` | A | 0.0 | 500 | 4.4 | [2.8, 6.2] | 0.029 | +1.6 | - | 1.08 | 0.37 | 102.9 | L4 |
+
+*(Full `X1`/`X2` rows stored in `stage1_results.jsonl`; `X1` EM was 1.1–1.9% on T2 and 2.4–2.8% on T1; `X2` EM was 0.3–1.2% on T2 and 2.0–3.2% on T1.)*
+
+### Attempt 2 (Gate 1 Fix): Decoder Variant B (Deep Soft-KV) + $\mathcal{L}_{\text{sep}}$
+*Pending Colab execution.*
 
 ## Stage 2 — Learned Discrete (`C5a`, `C5b`) & PTQ (`C4a–c`)
 *Pending Gate 1.*
