@@ -349,9 +349,17 @@ def verify_variant_b_equivalence(
       (b) identical greedy outputs for the first 32 tokens.
     """
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
+    orig_dtype = next(model.parameters()).dtype
     orig_pad_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
+
+    # Run the equivalence assertion in float32 (Qwen3-0.6B is only ~2.4 GB in fp32)
+    # so bf16's 7-bit mantissa cuBLAS batching drift (~0.5 even on unpadded items)
+    # doesn't mask or falsely fail the strict <= 1e-2 masking/RoPE/cache check.
+    cast_to_fp32 = orig_dtype == torch.bfloat16
+    if cast_to_fp32:
+        model.to(torch.float32)
+    dtype = next(model.parameters()).dtype
 
     prompts = [
         "Question: What is Alice's color?\nRespond with ONLY the single requested value.",
@@ -457,6 +465,8 @@ def verify_variant_b_equivalence(
             if text_i == texts_batch[i]:
                 exact_matches += 1
     finally:
+        if cast_to_fp32:
+            model.to(orig_dtype)
         if torch.cuda.is_available():
             torch.backends.cuda.enable_flash_sdp(prev_flash)
             torch.backends.cuda.enable_mem_efficient_sdp(prev_mem)
@@ -466,13 +476,12 @@ def verify_variant_b_equivalence(
     del decoder_b
     torch.cuda.empty_cache()
 
-    # In bf16 (7-bit mantissa), 1-2 ULPs on logits of magnitude ~20 is ~0.125-0.25;
-    # enforce strict 1e-2 for fp32/fp16 and 0.25 for bf16 alongside 100% greedy token match.
-    tol = 0.25 if dtype == torch.bfloat16 else 1e-2
+    tol = 1e-2
     passed = (max_logit_diff <= tol) and (exact_matches == bs)
     result = {
         "passed": passed,
-        "dtype": str(dtype),
+        "checked_dtype": str(dtype),
+        "orig_dtype": str(orig_dtype),
         "tol": tol,
         "max_first_step_logit_diff": round(max_logit_diff, 6),
         "per_item_diffs": per_item_diffs,
