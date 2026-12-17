@@ -113,11 +113,24 @@ class TextEntropyScorer:
         bits_map: Dict[int, float] = {i: 0.0 for i in range(len(messages))}
         toks_map: Dict[int, int] = {i: len(toks) for i, toks in enumerate(msg_token_lists)}
 
-        # Process non-empty messages in batches (right-padded for causal LM loss)
-        for start in range(0, len(non_empty_indices), self.batch_size):
-            batch_indices = non_empty_indices[start : start + self.batch_size]
+        # Process non-empty messages in memory-bounded batches (token budget <= 4096)
+        # Prevents [B, T, V] fp32 logits/log_softmax OOM on large-vocab models (e.g. Qwen3 V=151,936).
+        prefix_len = len(self.prefix_ids)
+        max_tokens_per_batch = 4096
+        idx_pos = 0
+        while idx_pos < len(non_empty_indices):
+            # Build a sub-batch respecting both self.batch_size and max_tokens_per_batch
+            first_len = prefix_len + len(msg_token_lists[non_empty_indices[idx_pos]])
+            sub_bs = max(1, min(self.batch_size, max_tokens_per_batch // max(first_len, 1)))
+            batch_indices = non_empty_indices[idx_pos : idx_pos + sub_bs]
             seqs = [self.prefix_ids + msg_token_lists[i] for i in batch_indices]
             max_len = max(len(s) for s in seqs)
+            # Shrink sub-batch if a later sequence in this slice is much longer
+            while len(batch_indices) > 1 and (len(batch_indices) * max_len > max_tokens_per_batch):
+                batch_indices = batch_indices[: max(1, len(batch_indices) // 2)]
+                seqs = [self.prefix_ids + msg_token_lists[i] for i in batch_indices]
+                max_len = max(len(s) for s in seqs)
+            idx_pos += len(batch_indices)
 
             input_ids = torch.full(
                 (len(seqs), max_len), self.pad_id, dtype=torch.long, device=device
@@ -130,21 +143,23 @@ class TextEntropyScorer:
                 attention_mask[row_idx, : len(seq)] = 1
 
             outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-            # Shift logits and labels: logits[:, t] predicts input_ids[:, t+1]
-            shift_logits = outputs.logits[:, :-1, :].float()
-            shift_labels = input_ids[:, 1:]
-            log_probs = F.log_softmax(shift_logits, dim=-1)
-            token_nll_nats = -log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+            logits = outputs.logits
 
-            prefix_len = len(self.prefix_ids)
             for row_idx, orig_idx in enumerate(batch_indices):
                 seq_len = len(seqs[row_idx])
                 # Message tokens live at input positions [prefix_len, seq_len - 1]
-                # which correspond to shifted positions [prefix_len - 1, seq_len - 2]
+                # predicted by logits at [prefix_len - 1, seq_len - 2]
                 msg_start = max(0, prefix_len - 1)
                 msg_end = seq_len - 1
-                msg_nats = float(token_nll_nats[row_idx, msg_start:msg_end].sum().item())
+                if msg_end <= msg_start:
+                    bits_map[orig_idx] = 0.0
+                    continue
+                row_logits = logits[row_idx, msg_start:msg_end, :].float()
+                row_targets = input_ids[row_idx, msg_start + 1 : msg_end + 1]
+                msg_nats = float(F.cross_entropy(row_logits, row_targets, reduction="sum").item())
                 bits_map[orig_idx] = msg_nats / ln2
+
+            del outputs, logits, input_ids, attention_mask
 
         per_item_bits = [bits_map[i] for i in range(len(messages))]
         per_item_tokens = [toks_map[i] for i in range(len(messages))]
