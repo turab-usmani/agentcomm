@@ -19,13 +19,28 @@ No numbers are ever invented or assumed; entries are populated strictly from Col
 *Note:* Notice `Qwen3-0.6B` has `num_attention_heads * head_dim = 2048 != hidden_size (1024)`, confirming the importance of reading `head_dim` strictly from `config.json`. All 3 models passed FP16 on T4 cleanly — `FORCE_FP32_QWEN = False` is cleared for Stage 0.
 
 ### Dataset Metadata & Hidden-State Footprint
-*Pending Colab execution.*
+*Date: 2026-12-17*
+* **T1 Fixed-Roster Registry:** $H_{\text{task}}(4) = 80$, $H_{\text{task}}(8) = 160$, $H_{\text{task}}(16) = 320$ bits; `train = 15,000` (5k/N), `val = 1,500` (500/N), `test = 2,000` per $N$ (6k total).
+* **T2 Split GSM8K:** Raw train `7,473` → dropped `79` (<2 sents) and `3,056` (digit in question) → kept `4,338` (`train = 3,905`, `val = 433`). Raw test `1,319` → dropped `16` (<2 sents) and `553` (digit in question) → kept `750`.
+* **Estimated FP16 Sender Hidden-State Cache (all splits):** `Qwen/Qwen3-1.7B = 16.892 GB`, `meta-llama/Llama-3.2-1B-Instruct = 15.370 GB` (fits comfortably in 50.99 GB High-RAM per active task).
 
-### Text Baseline Frontier (`C0`, `C1`, `C2a`, `C2b`, `C2c`, `C2d`)
+### Text Baseline Frontier (`C0`, `C1`, `C2a`, `C2b`, `C2c`, `C2d`) — Headline Summary
+*Date: 2026-12-17 | GPU: A100 | Dtype: `bfloat16` | Full 183-row log saved on Drive (`stage0_results.jsonl`)*
 
-| Date | Pair | Task | Cond | B | N | EM (%) | 95% CI | NumRec (%) | Trunc (%) | Nom Bits | Ent Bits | Dtype | GPU | Config Hash |
-|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|---|
-| *(pending)* | | | | | | | | | | | | | | |
+| Pair | Task | C0 EM (%) | C1 EM (%) | C1 − C0 | C1 Nom / Ent Bits | Best Text @ B=16 EM (%) | Best Text @ B=64 EM (%) | Best Text @ B=128 EM (%) | C1 NumRec (%) | C1 Trunc (%) |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| `qwen3_1.7b` | `t1_N4` | 1.9 | 97.0 | **+95.1** | 1375.8 / 221.1 | 19.1 (`C2d`) | 71.8 (`C2b`) | 97.4 (`C2b`) | - | - |
+| `qwen3_1.7b` | `t1_N8` | 2.6 | 91.2 | **+88.6** | 2768.6 / 365.6 | 10.2 (`C2d`) | 30.8 (`C2b`) | 69.2 (`C2b`) | - | - |
+| `qwen3_1.7b` | `t1_N16` | 2.1 | 82.3 | **+80.2** | 5569.8 / 646.9 | 6.8 (`C2a`) | 18.0 (`C2b`) | 39.2 (`C2b`) | - | - |
+| `qwen3_1.7b` | `t2` | 2.0 | 68.1 | **+66.1** | 849.2 / 183.8 | 9.8 (`C2a`) | 60.2 (`C2b`) | 70.0 (`C2b`) | 98.9 | **7.3** (→384) |
+| `llama3.2_1b` | `t1_N4` | 1.8 | 49.2 | **+47.4** | 1220.7 / 229.0 | 28.2 (`C2d`) | 44.0 (`C2b`) | 49.4 (`C2b`) | - | - |
+| `llama3.2_1b` | `t1_N8` | 2.1 | 59.7 | **+57.6** | 2458.2 / 377.9 | 14.8 (`C2d`) | 30.9 (`C2d`) | 51.2 (`C2b`) | - | - |
+| `llama3.2_1b` | `t1_N16` | 1.7 | 54.9 | **+53.2** | 4948.5 / 657.2 | 7.7 (`C2d`) | 16.4 (`C2d`) | 28.0 (`C2b`) | - | - |
+| `llama3.2_1b` | `t2` | 1.1 | 40.1 | **+39.0** | 798.7 / 176.4 | 5.8 (`C2a`) | 40.0 (`C2b`) | 42.8 (`C2b`) | 93.8 | 1.3 |
+| `e2_qwen_to_llama` | `t1_N4` | 1.8 | 49.2 | **+47.4** | 1375.8 / 229.0 | 25.1 (`C2d`) | 54.8 (`C2a`) | 51.8 (`C2a`) | - | - |
+| `e2_qwen_to_llama` | `t1_N8` | 2.1 | 59.7 | **+57.6** | 2768.6 / 377.9 | 13.0 (`C2d`) | 31.6 (`C2a`) | 47.2 (`C2b`) | - | - |
+| `e2_qwen_to_llama` | `t1_N16` | 1.7 | 54.9 | **+53.2** | 5569.8 / 657.2 | 7.6 (`C2a`) | 16.2 (`C2a`) | 29.2 (`C2a`) | - | - |
+| `e2_qwen_to_llama` | `t2` | 1.1 | 40.1 | **+39.0** | 849.2 / 176.4 | 7.8 (`C2a`) | 38.4 (`C2b`) | 42.8 (`C2b`) | 93.8 | 1.3 |
 
 ---
 

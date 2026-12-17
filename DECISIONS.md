@@ -27,5 +27,19 @@ Every gate decision (**GO / FIX / PIVOT / STOP**) and plan deviation is recorded
 
 ---
 
-## Gate 0 (Target: Dec 16, 2026)
-*Pending Stage 0 results.*
+## 2026-12-17 — Gate 0: **GO**
+
+- **Decision:** **GO** to Stage 1 (Continuous Upper Bound `C3`).
+- **Numeric justification (criterion: `C1 - C0 >= 20` pts on T1 & T2; `C2c/C2d @ B<=16` must not saturate `C1`):**
+  - `qwen3_1.7b`: `C1 - C0` = **+95.1** (`t1_N4`), **+88.6** (`t1_N8`), **+80.2** (`t1_N16`), **+66.1** (`t2`).
+  - `llama3.2_1b`: `C1 - C0` = **+47.4** (`t1_N4`), **+57.6** (`t1_N8`), **+53.2** (`t1_N16`), **+39.0** (`t2`).
+  - `e2_qwen_to_llama`: `C1 - C0` = **+47.4** (`t1_N4`), **+57.6** (`t1_N8`), **+53.2** (`t1_N16`), **+39.0** (`t2`).
+  - At `B <= 16`, best text is far below `C1` everywhere (max 28.2% vs 49.2% on `llama3.2_1b t1_N4`; 9.8% vs 68.1% on `qwen3_1.7b t2`).
+- **T2 `max_new_tokens` Decision:** `qwen3_1.7b` T2 `C1` triggered the >2% truncation check (7.3% without `####` marker even at 384). Per Section 0, lock `max_new_tokens = 384` for all T2 evaluations in Stages 1–4.
+- **FP16-on-T4 Decision:** All 3 models (`Qwen3-0.6B`, `Qwen3-1.7B`, `Llama-3.2-1B-Instruct`) passed the T4 FP16 finite-logit/grad + greedy-agreement check (`float16_ok`), so T4 FP32 fallback is not needed.
+- **Text Baseline Note:** On T1, unlabeled `C2c`/`C2d` (`Alice:red,Tokyo,1042;`) plateaued near ~34% (~1/3 of attributes) on Qwen3, and `Llama-3.2-1B` struggled with 3-shot `C2c` on T1 (0–2.8%), making `C2b` (labeled raw truncation) and `C2a` (summary) the strongest text baselines on T1. Document this transparently in the paper and compare learned channels against `max(C2a, C2b, C2c, C2d)` at equal bits so our comparison is strictly conservative.
+
+---
+
+## Gate 1 (Hard ICML Deadline: Dec 19, 2026)
+*Pending Stage 1 results.*
