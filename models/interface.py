@@ -384,13 +384,12 @@ def verify_variant_b_equivalence(
     )
     first_logits_batch = out_batch.logits[:, -1, :].float()
 
-    # Batched greedy generate (explicitly passing past_key_values + full attention_mask + cache_position)
+    # Batched greedy generate (HF transformers 5.x computes cache_position automatically from past_key_values)
     # Note: HF generate() expects attention_mask of shape [B, M + L] when past_key_values has M tokens.
     gen_batch = model.generate(
         input_ids=enc_batch["input_ids"],
         attention_mask=full_mask_batch,
         past_key_values=kv_list_to_dynamic_cache(kv_list_batch),
-        cache_position=cache_pos_batch,
         max_new_tokens=max_new_tokens,
         do_sample=False,
         use_cache=True,
@@ -425,7 +424,6 @@ def verify_variant_b_equivalence(
             input_ids=enc_i["input_ids"],
             attention_mask=full_mask_i,
             past_key_values=kv_list_to_dynamic_cache(kv_i),
-            cache_position=cache_pos_i,
             max_new_tokens=max_new_tokens,
             do_sample=False,
             use_cache=True,

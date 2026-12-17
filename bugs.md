@@ -29,3 +29,9 @@ Brief running history of bugs encountered during execution and the exact code ch
 - **Symptom:** `torch.OutOfMemoryError: Tried to allocate 23.84 GiB` at `shift_logits = outputs.logits[:, :-1, :].float()` on A100 80 GB.
 - **Root cause:** With `eval_batch_size=128`, `seq_len≈330` (`t1_N16` full context), and Qwen3 `vocab_size=151,936`, materializing `[B, T, V]` in FP32 plus `F.log_softmax` allocated >50 GiB.
 - **Fix (`bits.py`):** Added dynamic token-budget sub-batching (`max_tokens_per_batch=4096`) and replaced full-batch FP32 `log_softmax` with per-row sliced `F.cross_entropy(logits[row_idx, msg_start:msg_end].float(), targets, reduction="sum")`. Cuts peak entropy-scoring VRAM from >60 GiB to ~1.2 GiB with identical mathematical output.
+
+### 5. `transformers 5.x` `generate()` Rejects `cache_position` Kwarg in Variant B
+- **Date:** 2026-12-17
+- **Symptom:** `ValueError: The following model_kwargs are not used by the model: ['cache_position']` during `verify_variant_b_equivalence` in `02_stage1.ipynb` Cell 2.
+- **Root cause:** In `transformers 5.x`, `model.generate()` computes `cache_position` automatically from `past_key_values` and rejects passing `cache_position` as a top-level kwarg (unlike `model.forward()`).
+- **Fix (`models/interface.py`, `eval.py`):** Removed `cache_position=` from `model.generate()` calls while keeping explicit `cache_position` and `position_ids` in `model.forward()`.

@@ -159,13 +159,11 @@ def batched_generate_with_latent(
             m = interface.num_slots
             prefix_mask = torch.ones((len(batch_items), m), dtype=enc["attention_mask"].dtype, device=device)
             full_mask = torch.cat([prefix_mask, enc["attention_mask"]], dim=1)
-            cache_pos = torch.arange(m, m + prompt_len, device=device)
 
             gen_ids = model.generate(
                 input_ids=enc["input_ids"],
                 attention_mask=full_mask,
                 past_key_values=kv_list_to_dynamic_cache(decoded),
-                cache_position=cache_pos,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 use_cache=True,
