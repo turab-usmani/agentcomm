@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -84,11 +85,17 @@ def _check_not_tpu_or_cpu() -> None:
         )
 
 
+_LARGE_MODEL_RE = re.compile(r"(?<![\d.])(?:4|7|8|14|32|70)b\b", flags=re.IGNORECASE)
+
+
+def _is_4b_plus_model(model_name: Optional[str]) -> bool:
+    """Return True if model_name denotes a 4B+ parameter model (avoids matching '1.7B' as '7B')."""
+    return bool(model_name and _LARGE_MODEL_RE.search(model_name))
+
+
 def guard_model_vram(model_name: str, profile: HardwareProfile) -> None:
     """Abort loudly if a 4B+ model is accidentally launched on a <20 GB GPU (e.g. T4)."""
-    lower = model_name.lower()
-    is_4b_plus = any(tag in lower for tag in ("4b", "7b", "8b", "14b"))
-    if is_4b_plus and profile.vram_gb < 20.0:
+    if _is_4b_plus_model(model_name) and profile.vram_gb < 20.0:
         raise RuntimeError(
             f"ABORT: Model '{model_name}' requires >=20 GB VRAM (L4/A100/G4). "
             f"Detected {profile.gpu_name} ({profile.vram_gb:.1f} GB). "
@@ -108,7 +115,7 @@ def detect_hardware(model_name: Optional[str] = None) -> HardwareProfile:
     system_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
     name_upper = gpu_name.upper()
 
-    is_4b = bool(model_name and "4b" in model_name.lower())
+    is_4b = _is_4b_plus_model(model_name)
 
     if "T4" in name_upper or (cc == (7, 5) and vram_gb < 20.0):
         profile = HardwareProfile(
@@ -507,13 +514,18 @@ def run_fp16_safety_check(
         prompt_len = inputs["input_ids"].shape[1]
         texts_low = tokenizer.batch_decode(gen_low[:, prompt_len:], skip_special_tokens=True)
 
-    # Dummy FP32 soft-token interface backward check
+    # Dummy FP32 soft-token interface backward check (realistic CE loss + norm-matched soft tokens)
     soft_proj = torch.nn.Linear(64, hidden_size, dtype=torch.float32, device="cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=profile.use_grad_scaler)
+    optimizer = torch.optim.AdamW(soft_proj.parameters(), lr=1e-4)
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=profile.use_grad_scaler)
     dummy_z = torch.randn(2, 4, 64, dtype=torch.float32, device="cuda")
     embed_layer = model.get_input_embeddings()
     base_embeds = embed_layer(inputs["input_ids"][:2])
-    soft_tokens = soft_proj(dummy_z).to(profile.model_dtype)
+    target_norm = base_embeds.float().norm(dim=-1).mean().clamp(min=1e-4)
+    raw_soft = soft_proj(dummy_z)
+    soft_tokens = (
+        raw_soft / raw_soft.norm(dim=-1, keepdim=True).clamp(min=1e-6) * target_norm
+    ).to(profile.model_dtype)
     combined_embeds = torch.cat([soft_tokens, base_embeds], dim=1)
     comb_mask = torch.cat(
         [
@@ -523,9 +535,13 @@ def run_fp16_safety_check(
         dim=1,
     )
     out_bwd = model(inputs_embeds=combined_embeds, attention_mask=comb_mask)
-    loss = out_bwd.logits[:, -1, :].float().pow(2).mean()
+    # Standard next-token cross-entropy on the final 4 prompt tokens (matches real training)
+    shift_logits = out_bwd.logits[:, -5:-1, :].float().reshape(-1, out_bwd.logits.size(-1))
+    shift_labels = inputs["input_ids"][:2, -4:].reshape(-1)
+    loss = torch.nn.functional.cross_entropy(shift_logits, shift_labels)
+    optimizer.zero_grad()
     scaler.scale(loss).backward()
-    scaler.unscale_(torch.optim.AdamW(soft_proj.parameters(), lr=1e-4))
+    scaler.unscale_(optimizer)
     nan_inf_grads = any(
         (p.grad is None) or bool((~torch.isfinite(p.grad)).any().item())
         for p in soft_proj.parameters()
