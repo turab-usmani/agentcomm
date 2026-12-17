@@ -190,7 +190,7 @@ def forward_receiver_loss(
             position_ids=pos_ids,
             past_key_values=kv_list_to_dynamic_cache(decoded),
             cache_position=cache_pos,
-            use_cache=True,
+            use_cache=False,
         )
         logits = outputs.logits
 
@@ -293,12 +293,14 @@ def train_interface(args: argparse.Namespace) -> Path:
             args.sender, args.task, args.layer, profile, smoke=args.smoke
         )
 
-    # Load ONE frozen receiver LLM (with grad checkpointing per profile)
+    # Load ONE frozen receiver LLM.
+    # Note: gradient checkpointing works cleanly for Variant A (inputs_embeds requires grad, use_cache=False),
+    # but is disabled for Variant B because torch.utils.checkpoint cannot trace gradients through DynamicCache objects.
     model, tokenizer, profile, recv_cfg = load_frozen_backbone(
         args.receiver,
         profile,
         force_fp32=args.force_fp32,
-        enable_grad_checkpointing=True,
+        enable_grad_checkpointing=(args.decoder.upper() == "A"),
     )
 
     if is_homogeneous:

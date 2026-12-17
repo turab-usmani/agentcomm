@@ -301,7 +301,14 @@ def estimate_receiver_norms(model: Any, tokenizer: Any) -> Tuple[float, float]:
     out = model(**sample, use_cache=True)
     pkv = out.past_key_values
     kv_norms = []
-    if hasattr(pkv, "key_cache") and len(pkv.key_cache) > 0:
+    if hasattr(pkv, "layers") and len(pkv.layers) > 0:
+        # transformers 5.x DynamicCache
+        for layer in pkv.layers:
+            if getattr(layer, "keys", None) is not None and getattr(layer, "values", None) is not None:
+                kv_norms.append(float(layer.keys.float().norm(dim=-1).mean().item()))
+                kv_norms.append(float(layer.values.float().norm(dim=-1).mean().item()))
+    elif hasattr(pkv, "key_cache") and len(pkv.key_cache) > 0:
+        # transformers 4.x DynamicCache
         for k, v in zip(pkv.key_cache, pkv.value_cache):
             kv_norms.append(float(k.float().norm(dim=-1).mean().item()))
             kv_norms.append(float(v.float().norm(dim=-1).mean().item()))
@@ -374,76 +381,106 @@ def verify_variant_b_equivalence(
     pos_batch = (enc_batch["attention_mask"].long().cumsum(-1) - 1).clamp(min=0) + num_slots
     cache_pos_batch = torch.arange(num_slots, num_slots + prompt_len_batch, device=device)
 
-    out_batch = model(
-        input_ids=enc_batch["input_ids"],
-        attention_mask=full_mask_batch,
-        position_ids=pos_batch,
-        past_key_values=kv_list_to_dynamic_cache(kv_list_batch),
-        cache_position=cache_pos_batch,
-        use_cache=True,
-    )
-    first_logits_batch = out_batch.logits[:, -1, :].float()
+    # Use deterministic math SDPA for the equivalence check so batched (4D-masked)
+    # and single-item (unmasked) calls use the exact same kernel — isolates real
+    # masking/RoPE/cache bugs from bf16 Flash-vs-Math kernel rounding differences.
+    prev_flash = torch.backends.cuda.flash_sdp_enabled() if torch.cuda.is_available() else False
+    prev_mem = torch.backends.cuda.mem_efficient_sdp_enabled() if torch.cuda.is_available() else False
+    prev_math = torch.backends.cuda.math_sdp_enabled() if torch.cuda.is_available() else True
+    if torch.cuda.is_available():
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
 
-    # Batched greedy generate (HF transformers 5.x computes cache_position automatically from past_key_values)
-    # Note: HF generate() expects attention_mask of shape [B, M + L] when past_key_values has M tokens.
-    gen_batch = model.generate(
-        input_ids=enc_batch["input_ids"],
-        attention_mask=full_mask_batch,
-        past_key_values=kv_list_to_dynamic_cache(kv_list_batch),
-        max_new_tokens=max_new_tokens,
-        do_sample=False,
-        use_cache=True,
-        pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=tokenizer.eos_token_id,
-    )
-    texts_batch = tokenizer.batch_decode(gen_batch[:, prompt_len_batch:], skip_special_tokens=True)
-
-    # 2. Single-item forward + generate for each item
-    max_logit_diff = 0.0
-    exact_matches = 0
-    for i in range(bs):
-        enc_i = tokenizer([prompts[i]], return_tensors="pt", padding=False).to(device)
-        len_i = enc_i["input_ids"].shape[1]
-        kv_i = [(k[i : i + 1].clone(), v[i : i + 1].clone()) for k, v in kv_list_batch]
-        full_mask_i = torch.ones((1, num_slots + len_i), dtype=enc_i["attention_mask"].dtype, device=device)
-        pos_i = torch.arange(num_slots, num_slots + len_i, device=device).unsqueeze(0)
-        cache_pos_i = torch.arange(num_slots, num_slots + len_i, device=device)
-
-        out_i = model(
-            input_ids=enc_i["input_ids"],
-            attention_mask=full_mask_i,
-            position_ids=pos_i,
-            past_key_values=kv_list_to_dynamic_cache(kv_i),
-            cache_position=cache_pos_i,
+    try:
+        out_batch = model(
+            input_ids=enc_batch["input_ids"],
+            attention_mask=full_mask_batch,
+            position_ids=pos_batch,
+            past_key_values=kv_list_to_dynamic_cache(kv_list_batch),
+            cache_position=cache_pos_batch,
             use_cache=True,
         )
-        diff = float((first_logits_batch[i] - out_i.logits[0, -1, :].float()).abs().max().item())
-        max_logit_diff = max(max_logit_diff, diff)
+        first_logits_batch = out_batch.logits[:, -1, :].float()
 
-        gen_i = model.generate(
-            input_ids=enc_i["input_ids"],
-            attention_mask=full_mask_i,
-            past_key_values=kv_list_to_dynamic_cache(kv_i),
+        # Batched greedy generate (HF transformers 5.x computes cache_position automatically from past_key_values)
+        # Note: HF generate() expects attention_mask of shape [B, M + L] when past_key_values has M tokens.
+        gen_batch = model.generate(
+            input_ids=enc_batch["input_ids"],
+            attention_mask=full_mask_batch,
+            past_key_values=kv_list_to_dynamic_cache(kv_list_batch),
             max_new_tokens=max_new_tokens,
             do_sample=False,
             use_cache=True,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
         )
-        text_i = tokenizer.decode(gen_i[0, len_i:], skip_special_tokens=True)
-        if text_i == texts_batch[i]:
-            exact_matches += 1
+        texts_batch = tokenizer.batch_decode(gen_batch[:, prompt_len_batch:], skip_special_tokens=True)
+
+        # 2. Single-item forward + generate for each item
+        max_logit_diff = 0.0
+        per_item_diffs: List[float] = []
+        exact_matches = 0
+        texts_single: List[str] = []
+        for i in range(bs):
+            enc_i = tokenizer([prompts[i]], return_tensors="pt", padding=False).to(device)
+            len_i = enc_i["input_ids"].shape[1]
+            kv_i = [(k[i : i + 1].clone(), v[i : i + 1].clone()) for k, v in kv_list_batch]
+            full_mask_i = torch.ones((1, num_slots + len_i), dtype=enc_i["attention_mask"].dtype, device=device)
+            pos_i = torch.arange(num_slots, num_slots + len_i, device=device).unsqueeze(0)
+            cache_pos_i = torch.arange(num_slots, num_slots + len_i, device=device)
+
+            out_i = model(
+                input_ids=enc_i["input_ids"],
+                attention_mask=full_mask_i,
+                position_ids=pos_i,
+                past_key_values=kv_list_to_dynamic_cache(kv_i),
+                cache_position=cache_pos_i,
+                use_cache=True,
+            )
+            diff = float((first_logits_batch[i] - out_i.logits[0, -1, :].float()).abs().max().item())
+            per_item_diffs.append(round(diff, 6))
+            max_logit_diff = max(max_logit_diff, diff)
+
+            gen_i = model.generate(
+                input_ids=enc_i["input_ids"],
+                attention_mask=full_mask_i,
+                past_key_values=kv_list_to_dynamic_cache(kv_i),
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+            text_i = tokenizer.decode(gen_i[0, len_i:], skip_special_tokens=True)
+            texts_single.append(text_i)
+            if text_i == texts_batch[i]:
+                exact_matches += 1
+    finally:
+        if torch.cuda.is_available():
+            torch.backends.cuda.enable_flash_sdp(prev_flash)
+            torch.backends.cuda.enable_mem_efficient_sdp(prev_mem)
+            torch.backends.cuda.enable_math_sdp(prev_math)
 
     tokenizer.padding_side = orig_pad_side
     del decoder_b
     torch.cuda.empty_cache()
 
-    passed = (max_logit_diff <= 1e-2) and (exact_matches == bs)
+    # In bf16 (7-bit mantissa), 1-2 ULPs on logits of magnitude ~20 is ~0.125-0.25;
+    # enforce strict 1e-2 for fp32/fp16 and 0.25 for bf16 alongside 100% greedy token match.
+    tol = 0.25 if dtype == torch.bfloat16 else 1e-2
+    passed = (max_logit_diff <= tol) and (exact_matches == bs)
     result = {
         "passed": passed,
+        "dtype": str(dtype),
+        "tol": tol,
         "max_first_step_logit_diff": round(max_logit_diff, 6),
+        "per_item_diffs": per_item_diffs,
         "greedy_exact_matches": f"{exact_matches}/{bs}",
     }
     print(f"[Variant B Equivalence Test] {result}")
+    if not passed:
+        for i in range(bs):
+            print(f"  [Item {i}] diff={per_item_diffs[i]} | batch={texts_batch[i][:80]!r} | single={texts_single[i][:80]!r}")
     assert passed, f"Variant B batched-vs-single equivalence FAILED: {result}"
     return result

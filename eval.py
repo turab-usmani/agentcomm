@@ -211,6 +211,7 @@ def evaluate_checkpoint(
     results_jsonl: Optional[Path] = None,
     seed: int = 42,
     force_fp32: bool = False,
+    force_rerun: bool = False,
 ) -> List[Dict[str, Any]]:
     set_seed(seed)
     paths = get_paths()
@@ -223,8 +224,14 @@ def evaluate_checkpoint(
     receiver = meta["receiver"]
     layer = meta["layer"]
     smoke = bool(meta.get("smoke", False))
-    profile = detect_hardware(receiver)
-    is_homogeneous = sender == receiver
+
+    out_jsonl = results_jsonl or (
+        paths["results_dir"] / ("stage1_smoke_results.jsonl" if smoke else "stage1_results.jsonl")
+    )
+    existing_done = set()
+    if out_jsonl.exists() and not force_rerun:
+        for r in read_jsonl(out_jsonl):
+            existing_done.add((r.get("run_name"), r.get("task_key"), r.get("condition")))
 
     split_files = get_split_files(paths["data_dir"], task, smoke=smoke)
     prefix = f"{task}_smoke" if smoke else task
@@ -232,6 +239,20 @@ def evaluate_checkpoint(
         eval_split_keys = [f"{prefix}_test_N4", f"{prefix}_test_N8", f"{prefix}_test_N16"]
     else:
         eval_split_keys = [f"{prefix}_test"]
+
+    # Skip loading model entirely if all splits for this run are already evaluated
+    pending_splits = []
+    for sk in eval_split_keys:
+        tk = f"t1_{sk.split('_')[-1]}" if task == "t1" else "t2"
+        if (meta["run_name"], tk, "C3") not in existing_done:
+            pending_splits.append(sk)
+    if not pending_splits:
+        print(f"[Skip] All eval splits already logged for {meta['run_name']} in {out_jsonl}")
+        return []
+    eval_split_keys = pending_splits
+
+    profile = detect_hardware(receiver)
+    is_homogeneous = sender == receiver
 
     # Ensure test hidden states are cached (strict one-model rule for E2)
     cache_paths: Dict[str, Path] = {}
@@ -264,9 +285,6 @@ def evaluate_checkpoint(
     interface.load_state_dict(ckpt["interface_state_dict"])
     interface.eval()
 
-    out_jsonl = results_jsonl or (
-        paths["results_dir"] / ("stage1_smoke_results.jsonl" if smoke else "stage1_results.jsonl")
-    )
     stage0_jsonl = paths["results_dir"] / "stage0_results.jsonl"
 
     records: List[Dict[str, Any]] = []
@@ -423,6 +441,7 @@ def main() -> None:
     parser.add_argument("--subset-500", action="store_true")
     parser.add_argument("--t2-max-new-tokens", type=int, default=384)
     parser.add_argument("--force-fp32", action="store_true")
+    parser.add_argument("--force-rerun", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -432,6 +451,7 @@ def main() -> None:
         t2_max_new_tokens=args.t2_max_new_tokens,
         seed=args.seed,
         force_fp32=args.force_fp32,
+        force_rerun=args.force_rerun,
     )
 
 

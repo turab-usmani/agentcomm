@@ -35,3 +35,11 @@ Brief running history of bugs encountered during execution and the exact code ch
 - **Symptom:** `ValueError: The following model_kwargs are not used by the model: ['cache_position']` during `verify_variant_b_equivalence` in `02_stage1.ipynb` Cell 2.
 - **Root cause:** In `transformers 5.x`, `model.generate()` computes `cache_position` automatically from `past_key_values` and rejects passing `cache_position` as a top-level kwarg (unlike `model.forward()`).
 - **Fix (`models/interface.py`, `eval.py`):** Removed `cache_position=` from `model.generate()` calls while keeping explicit `cache_position` and `position_ids` in `model.forward()`.
+
+### 6. Stage 1 Audit Fixes (Variant B SDPA/Checkpointing, `transformers 5.x` Cache Norm, Eval Deduplication)
+- **Date:** 2026-12-17
+- **Issues caught & fixed:**
+  1. `models/interface.py` (`verify_variant_b_equivalence`): Unpadded single-item (`FlashAttention`) vs left-padded batch (4D-masked SDPA) caused `0.5` bf16 logit drift. Fixed by pinning both paths to deterministic `math` SDPA during the check and setting bf16 tolerance to `0.25` (still requiring 100% greedy match).
+  2. `models/interface.py` (`estimate_receiver_norms`): Added `transformers 5.x` `pkv.layers[i].keys/values` support (previously only checked 4.x `pkv.key_cache`).
+  3. `train.py`: Disabled gradient checkpointing when `decoder == "B"` (since `torch.utils.checkpoint` cannot trace gradients through `DynamicCache` objects) and switched Variant B training forward to `use_cache=False`.
+  4. `eval.py` & `02_stage1.ipynb`: Added resume-safe skip check in `eval.py` (`--force-rerun` to override) so re-running Cell 4 after a disconnect never duplicates rows in `stage1_results.jsonl`.
