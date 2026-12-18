@@ -151,12 +151,14 @@ class DeepSoftKVDecoder(nn.Module):
         head_dim: int,
         kv_stride: int = 1,
         kv_mean_norm: float = 1.0,
+        zero_init_gate: bool = False,
     ) -> None:
         super().__init__()
         self.num_hidden_layers = int(num_hidden_layers)
         self.num_kv_heads = int(num_key_value_heads)
         self.head_dim = int(head_dim)
         self.kv_stride = int(kv_stride)
+        self.zero_init_gate = bool(zero_init_gate)
         self.active_layers = list(range(0, self.num_hidden_layers, self.kv_stride))
         self.register_buffer("kv_mean_norm", torch.tensor(float(kv_mean_norm), dtype=torch.float32))
 
@@ -168,10 +170,17 @@ class DeepSoftKVDecoder(nn.Module):
         )
         # Single fused projection for all active layers for speed & compactness
         self.kv_proj = nn.Linear(d_c, len(self.active_layers) * per_layer_kv_dim)
-        init_scale = float(kv_mean_norm) / math.sqrt(self.head_dim)
+        # If zero_init_gate is enabled, start with small K scale (0.1x) and zero-gated V (tanh(0)=0)
+        # so step 0 does not corrupt frozen attention across all layers (LLaMA-Adapter style).
+        init_scale = (0.1 if self.zero_init_gate else 1.0) * float(kv_mean_norm) / math.sqrt(self.head_dim)
         self.kv_scale = nn.Parameter(
             torch.full((len(self.active_layers), 2, self.num_kv_heads, 1, self.head_dim), init_scale, dtype=torch.float32)
         )
+        if self.zero_init_gate:
+            # Per-layer value gate initialized at 0.0 (tanh(0)=0); opens smoothly during training
+            self.v_gate = nn.Parameter(torch.zeros((len(self.active_layers), 1, 1, 1, 1), dtype=torch.float32))
+        else:
+            self.v_gate = None
 
     def forward(
         self, z: torch.Tensor, target_dtype: torch.dtype
@@ -186,6 +195,11 @@ class DeepSoftKVDecoder(nn.Module):
         # Permute to [n_active, 2, B, H_kv, M, D]
         raw = raw.permute(2, 3, 0, 4, 1, 5)
         scaled = raw * self.kv_scale.unsqueeze(2)
+        if self.v_gate is not None:
+            gate = torch.tanh(self.v_gate)  # [n_active, 1, 1, 1, 1]
+            k_part = scaled[:, 0:1]
+            v_part = scaled[:, 1:2] * gate.unsqueeze(1)
+            scaled = torch.cat([k_part, v_part], dim=1)
 
         with torch.no_grad():
             mean_norm = float(scaled.norm(dim=-1).mean().item())
@@ -237,6 +251,7 @@ class CommunicationInterface(nn.Module):
         embed_mean_norm: float = 1.0,
         kv_mean_norm: float = 1.0,
         kv_stride: int = 1,
+        zero_init_gate: bool = False,
     ) -> None:
         super().__init__()
         self.d_src = int(d_src)
@@ -267,6 +282,7 @@ class CommunicationInterface(nn.Module):
                 head_dim=int(receiver_cfg["head_dim"]),
                 kv_stride=kv_stride,
                 kv_mean_norm=kv_mean_norm,
+                zero_init_gate=zero_init_gate,
             )
         else:
             raise ValueError(f"Unknown decoder_variant: {decoder_variant}")

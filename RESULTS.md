@@ -61,8 +61,19 @@ No numbers are ever invented or assumed; entries are populated strictly from Col
 
 *(Full `X1`/`X2` rows stored in `stage1_results.jsonl`; `X1` EM was 1.1–1.9% on T2 and 2.4–2.8% on T1; `X2` EM was 0.3–1.2% on T2 and 2.0–3.2% on T1.)*
 
-### Attempt 2 (Gate 1 Fix): Decoder Variant B (Deep Soft-KV) + $\mathcal{L}_{\text{sep}}$
-*Pending Colab execution.*
+### Attempt 2 (Gate 1 Fix): Decoder Variant B (Deep Soft-KV) + $\mathcal{L}_{\text{sep}}$ (`sep=0.2`, `lr=3e-4`, 5 ep T1 / 8 ep T2)
+*Date: 2026-12-18 | GPU: L4 (`bfloat16`) | `Qwen/Qwen3-1.7B -> Qwen/Qwen3-1.7B` | Variant B `--smoke` grad check passed*
+
+| Task | Cond | M | Layer | Dec | SepW | N | EM (%) | 95% CI | NormGain | X1 Gap (pt) | NumRec (%) | NormRatio | s/step | ex/s | GPU |
+|---|---|---:|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
+| `t1_N4` | `C3` | 16 | `last` | B | 0.2 | 500 | 2.6 | [1.2, 4.0] | 0.007 | +0.0 | - | 1.00 | 0.54 | 126.9 | L4 |
+| `t1_N4` | `X1` | 16 | `last` | B | 0.2 | 500 | 2.6 | [1.2, 4.2] | 0.007 | - | - | 1.00 | 0.54 | 148.8 | L4 |
+| `t1_N4` | `X2` | 16 | `last` | B | 0.2 | 500 | 0.0 | [0.0, 0.0] | -0.020 | - | - | 0.99 | 0.54 | 101.2 | L4 |
+| `t1_N8` | `C3` | 16 | `last` | B | 0.2 | 500 | 2.4 | [1.2, 3.8] | -0.002 | +0.2 | - | 1.00 | 0.54 | 149.2 | L4 |
+| `t1_N16` | `C3` | 16 | `last` | B | 0.2 | 500 | 2.8 | [1.4, 4.2] | 0.009 | -1.2 | - | 1.00 | 0.54 | 139.7 | L4 |
+| `t2` | `C3` | 16 | `last` | B | 0.2 | 750 | 1.6 | [0.8, 2.5] | -0.006 | +0.3 | 16.0 | 1.00 | 1.72 | 3.1 | L4 |
+| `t2` | `X1` | 16 | `last` | B | 0.2 | 750 | 1.3 | [0.5, 2.3] | -0.010 | - | 13.2 | 1.00 | 1.72 | 3.1 | L4 |
+| `t2` | `X2` | 16 | `last` | B | 0.2 | 750 | 1.5 | [0.7, 2.4] | -0.008 | - | 9.7 | 1.00 | 1.72 | 3.1 | L4 |
 
 ## Stage 2 — Learned Discrete (`C5a`, `C5b`) & PTQ (`C4a–c`)
 *Pending Gate 1.*

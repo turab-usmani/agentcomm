@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from baselines.text_conditions import build_receiver_prompt, format_chat_prompt
 from models.interface import (
@@ -73,18 +73,23 @@ def build_run_name(
     sep_weight: float,
     seed: int,
     smoke: bool = False,
+    filter_t1_n: Optional[int] = None,
+    zero_init_gate: bool = False,
+    receiver_lora_r: int = 0,
 ) -> str:
     parts = [
         "smoke" if smoke else "run",
-        task,
+        f"{task}_N{filter_t1_n}" if (task == "t1" and filter_t1_n is not None) else task,
         f"{_safe_tag(sender)}_to_{_safe_tag(receiver)}",
         f"q-{quantizer}",
         f"M{num_slots}",
         f"L-{layer}",
-        f"dec-{decoder.upper()}",
+        f"dec-{decoder.upper()}{'_zgate' if zero_init_gate else ''}",
         f"sep-{sep_weight:g}",
-        f"s{seed}",
     ]
+    if receiver_lora_r > 0:
+        parts.append(f"rlora-r{receiver_lora_r}")
+    parts.append(f"s{seed}")
     return "__".join(parts)
 
 
@@ -321,11 +326,43 @@ def train_interface(args: argparse.Namespace) -> Path:
     embed_mean_norm, kv_mean_norm = estimate_receiver_norms(model, tokenizer)
     print(f"[Norms] Receiver embed_mean_norm={embed_mean_norm:.4f} | kv_mean_norm={kv_mean_norm:.4f}")
 
+    # Optional diagnostic: lightweight Receiver LoRA (tests frozen-receiver vs adapted-receiver)
+    lora_params: List[torch.nn.Parameter] = []
+    if args.receiver_lora_r > 0:
+        from peft import LoraConfig, get_peft_model
+
+        lora_cfg = LoraConfig(
+            r=args.receiver_lora_r,
+            lora_alpha=2 * args.receiver_lora_r,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        lora_params = [p for p in model.parameters() if p.requires_grad]
+        print(f"[Diagnostic LoRA] Attached receiver LoRA r={args.receiver_lora_r}: {sum(p.numel() for p in lora_params) / 1e6:.2f}M trainable params")
+
     # Load packed FP16 hidden states directly into 50 GB CPU RAM
     split_files = get_split_files(paths["data_dir"], args.task, smoke=args.smoke)
     prefix = f"{args.task}_smoke" if args.smoke else args.task
-    train_ds = CachedHiddenStateDataset(read_jsonl(split_files[f"{prefix}_train"]), train_cache_p)
-    val_ds = CachedHiddenStateDataset(read_jsonl(split_files[f"{prefix}_val"]), val_cache_p)
+    train_rows = read_jsonl(split_files[f"{prefix}_train"])
+    val_rows = read_jsonl(split_files[f"{prefix}_val"])
+    train_ds_full = CachedHiddenStateDataset(train_rows, train_cache_p)
+    val_ds_full = CachedHiddenStateDataset(val_rows, val_cache_p)
+    d_src = train_ds_full.hidden_size
+
+    if args.task == "t1" and args.filter_t1_n is not None:
+        tr_idx = [i for i, r in enumerate(train_rows) if int(r["N"]) == args.filter_t1_n]
+        va_idx = [i for i, r in enumerate(val_rows) if int(r["N"]) == args.filter_t1_n]
+        train_ds: Any = Subset(train_ds_full, tr_idx)
+        val_ds: Any = Subset(val_ds_full, va_idx)
+        print(f"[Filter] Restricted T1 to N={args.filter_t1_n}: train={len(tr_idx)}, val={len(va_idx)}")
+    else:
+        train_ds = train_ds_full
+        val_ds = val_ds_full
 
     # Effective batch size locked at 16
     micro_bs = profile.micro_batch_size
@@ -349,7 +386,7 @@ def train_interface(args: argparse.Namespace) -> Path:
     )
 
     interface = CommunicationInterface(
-        d_src=train_ds.hidden_size,
+        d_src=d_src,
         receiver_cfg=recv_cfg,
         num_slots=args.M,
         d_c=args.d_c,
@@ -358,16 +395,21 @@ def train_interface(args: argparse.Namespace) -> Path:
         embed_mean_norm=embed_mean_norm,
         kv_mean_norm=kv_mean_norm,
         kv_stride=args.kv_stride,
+        zero_init_gate=args.zero_init_gate,
     ).to("cuda", dtype=torch.float32)
 
+    all_trainable_params = list(interface.parameters()) + lora_params
     n_params = sum(p.numel() for p in interface.parameters() if p.requires_grad)
-    print(f"[Interface] Trainable FP32 params: {n_params / 1e6:.2f}M | decoder={args.decoder} | M={args.M} | layer={args.layer}")
+    print(
+        f"[Interface] Trainable FP32 params: {n_params / 1e6:.2f}M | decoder={args.decoder} "
+        f"(zgate={args.zero_init_gate}) | M={args.M} | layer={args.layer} | recv_lora_r={args.receiver_lora_r}"
+    )
 
     steps_per_epoch = max(1, len(train_loader) // grad_accum)
     total_steps = 20 if args.smoke else (steps_per_epoch * args.epochs)
     warmup_steps = max(1, int(0.03 * total_steps))
 
-    optimizer = torch.optim.AdamW(interface.parameters(), lr=args.lr, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(all_trainable_params, lr=args.lr, weight_decay=0.01)
 
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
@@ -380,7 +422,10 @@ def train_interface(args: argparse.Namespace) -> Path:
 
     run_name = build_run_name(
         args.task, args.sender, args.receiver, args.quantizer,
-        args.M, args.layer, args.decoder, args.sep_loss_weight, args.seed, args.smoke
+        args.M, args.layer, args.decoder, args.sep_loss_weight, args.seed, args.smoke,
+        filter_t1_n=args.filter_t1_n,
+        zero_init_gate=args.zero_init_gate,
+        receiver_lora_r=args.receiver_lora_r,
     )
     run_dir = paths["checkpoints_dir"] / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -390,6 +435,7 @@ def train_interface(args: argparse.Namespace) -> Path:
     run_meta = {
         "run_name": run_name,
         "task": args.task,
+        "filter_t1_n": args.filter_t1_n,
         "sender": args.sender,
         "receiver": args.receiver,
         "quantizer": args.quantizer,
@@ -398,12 +444,14 @@ def train_interface(args: argparse.Namespace) -> Path:
         "layer": args.layer,
         "decoder": args.decoder.upper(),
         "kv_stride": args.kv_stride,
+        "zero_init_gate": args.zero_init_gate,
+        "receiver_lora_r": args.receiver_lora_r,
         "sep_loss_weight": args.sep_loss_weight,
         "epochs": args.epochs,
         "lr": args.lr,
         "seed": args.seed,
         "smoke": args.smoke,
-        "d_src": train_ds.hidden_size,
+        "d_src": d_src,
         "receiver_cfg": recv_cfg,
         "embed_mean_norm": embed_mean_norm,
         "kv_mean_norm": kv_mean_norm,
@@ -418,6 +466,8 @@ def train_interface(args: argparse.Namespace) -> Path:
         ckpt = load_checkpoint(latest_ckpt_p, restore_rng=True)
         if ckpt is not None:
             interface.load_state_dict(ckpt["interface_state_dict"])
+            if args.receiver_lora_r > 0 and "lora_state_dict" in ckpt:
+                model.load_state_dict(ckpt["lora_state_dict"], strict=False)
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             global_step = int(ckpt["global_step"])
@@ -485,7 +535,7 @@ def train_interface(args: argparse.Namespace) -> Path:
                     dec_gnorm = sum(p.grad.float().norm().item() for p in interface.decoder.parameters() if p.grad is not None)
                     print(f"[Smoke Grad Check] encoder_grad_norm={enc_gnorm:.4f} | decoder_grad_norm={dec_gnorm:.4f}")
                     assert enc_gnorm > 0.0 and dec_gnorm > 0.0, "Zero gradients detected in encoder/decoder!"
-                torch.nn.utils.clip_grad_norm_(interface.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(all_trainable_params, 1.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad()
@@ -514,18 +564,20 @@ def train_interface(args: argparse.Namespace) -> Path:
                 )
 
                 if checkpointer.should_save():
-                    save_checkpoint(
-                        latest_ckpt_p,
-                        {
-                            "meta": run_meta,
-                            "interface_state_dict": interface.state_dict(),
-                            "optimizer_state_dict": optimizer.state_dict(),
-                            "scheduler_state_dict": scheduler.state_dict(),
-                            "global_step": global_step,
-                            "epoch": epoch,
-                            "best_val_loss": best_val_loss,
-                        },
-                    )
+                    periodic_payload: Dict[str, Any] = {
+                        "meta": run_meta,
+                        "interface_state_dict": interface.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "global_step": global_step,
+                        "epoch": epoch,
+                        "best_val_loss": best_val_loss,
+                    }
+                    if args.receiver_lora_r > 0:
+                        periodic_payload["lora_state_dict"] = {
+                            k: v.detach().cpu() for k, v in model.state_dict().items() if "lora_" in k
+                        }
+                    save_checkpoint(latest_ckpt_p, periodic_payload)
                     checkpointer.mark_saved()
                     print(f"[Checkpoint] Periodic Drive save -> {latest_ckpt_p}")
 
@@ -549,6 +601,10 @@ def train_interface(args: argparse.Namespace) -> Path:
             "model_dtype": profile.model_dtype_str,
             "sec_per_step": round((time.time() - t_train_start) / max(steps_run_this_session, 1), 3),
         }
+        if args.receiver_lora_r > 0:
+            ckpt_payload["lora_state_dict"] = {
+                k: v.detach().cpu() for k, v in model.state_dict().items() if "lora_" in k
+            }
         save_checkpoint(latest_ckpt_p, ckpt_payload)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
@@ -578,6 +634,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layer", type=str, default="last")
     parser.add_argument("--decoder", type=str, default="A", choices=["A", "B"])
     parser.add_argument("--kv-stride", type=int, default=1)
+    parser.add_argument("--zero-init-gate", action="store_true", help="Zero-gate Variant B V projection (LLaMA-Adapter style).")
+    parser.add_argument("--receiver-lora-r", type=int, default=0, help="Diagnostic: attach r>0 LoRA to receiver attention.")
+    parser.add_argument("--filter-t1-n", type=int, default=None, choices=[4, 8, 16], help="Diagnostic: restrict T1 train/val to a single N.")
     parser.add_argument("--sep-loss-weight", type=float, default=0.0)
     parser.add_argument("--sep-margin", type=float, default=0.5)
     parser.add_argument("--epochs", type=int, default=3)

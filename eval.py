@@ -236,7 +236,10 @@ def evaluate_checkpoint(
     split_files = get_split_files(paths["data_dir"], task, smoke=smoke)
     prefix = f"{task}_smoke" if smoke else task
     if task == "t1":
-        eval_split_keys = [f"{prefix}_test_N4", f"{prefix}_test_N8", f"{prefix}_test_N16"]
+        if meta.get("filter_t1_n") is not None:
+            eval_split_keys = [f"{prefix}_test_N{meta['filter_t1_n']}"]
+        else:
+            eval_split_keys = [f"{prefix}_test_N4", f"{prefix}_test_N8", f"{prefix}_test_N16"]
     else:
         eval_split_keys = [f"{prefix}_test"]
 
@@ -263,6 +266,23 @@ def evaluate_checkpoint(
 
     model, tokenizer, profile, recv_cfg = load_frozen_backbone(receiver, profile, force_fp32=force_fp32)
 
+    if int(meta.get("receiver_lora_r", 0)) > 0:
+        from peft import LoraConfig, get_peft_model
+
+        r_val = int(meta["receiver_lora_r"])
+        lora_cfg = LoraConfig(
+            r=r_val,
+            lora_alpha=2 * r_val,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            lora_dropout=0.0,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
+        assert "lora_state_dict" in ckpt, "Checkpoint missing lora_state_dict!"
+        model.load_state_dict(ckpt["lora_state_dict"], strict=False)
+        model.eval()
+
     if is_homogeneous:
         for sk in eval_split_keys:
             res = cache_sender_hidden_states(
@@ -281,6 +301,7 @@ def evaluate_checkpoint(
         embed_mean_norm=float(meta["embed_mean_norm"]),
         kv_mean_norm=float(meta["kv_mean_norm"]),
         kv_stride=int(meta.get("kv_stride", 1)),
+        zero_init_gate=bool(meta.get("zero_init_gate", False)),
     ).to("cuda", dtype=torch.float32)
     interface.load_state_dict(ckpt["interface_state_dict"])
     interface.eval()
@@ -372,7 +393,8 @@ def evaluate_checkpoint(
                 "condition": cond_name,
                 "M": meta["M"],
                 "layer": layer,
-                "decoder": meta["decoder"],
+                "decoder": f"{meta['decoder']}_zg" if meta.get("zero_init_gate") else meta["decoder"],
+                "receiver_lora_r": int(meta.get("receiver_lora_r", 0)),
                 "sep_loss_weight": meta["sep_loss_weight"],
                 "n_examples": len(rows),
                 "em": round(em_mean, 4),
@@ -418,8 +440,8 @@ def format_stage1_summary_markdown(results_jsonl: Path) -> str:
         return "No Stage 1 results found."
     rows = read_jsonl(results_jsonl)
     lines = [
-        "| Task | Cond | M | Layer | Dec | SepW | N | EM (%) | 95% CI | NormGain | X1 Gap (pt) | NumRec (%) | NormRatio | s/step | ex/s | GPU |",
-        "|---|---|---:|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Task | Cond | M | Layer | Dec | LoRA | SepW | N | EM (%) | 95% CI | NormGain | X1 Gap (pt) | NumRec (%) | NormRatio | s/step | ex/s | GPU |",
+        "|---|---|---:|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in rows:
         ci = f"[{100*r['em_ci95'][0]:.1f}, {100*r['em_ci95'][1]:.1f}]"
@@ -427,9 +449,10 @@ def format_stage1_summary_markdown(results_jsonl: Path) -> str:
         gap = f"{100*r['content_use_gap']:+.1f}" if r.get("content_use_gap") is not None else "-"
         nr = f"{100*r['number_recall']:.1f}" if r.get("number_recall") is not None else "-"
         sps = f"{r['train_sec_per_step']:.2f}" if r.get("train_sec_per_step") is not None else "-"
+        lora_r = r.get("receiver_lora_r", 0)
         lines.append(
             f"| {r['task_key']} | {r['condition']} | {r['M']} | {r['layer']} | {r['decoder']} | "
-            f"{r['sep_loss_weight']} | {r['n_examples']} | {100*r['em']:.1f} | {ci} | {ng} | {gap} | "
+            f"{lora_r} | {r['sep_loss_weight']} | {r['n_examples']} | {100*r['em']:.1f} | {ci} | {ng} | {gap} | "
             f"{nr} | {r['norm_ratio']:.2f} | {sps} | {r['examples_per_sec']:.1f} | {r['gpu_tier']} |"
         )
     return "\n".join(lines)
@@ -440,6 +463,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best.pt or latest.pt.")
     parser.add_argument("--subset-500", action="store_true")
     parser.add_argument("--t2-max-new-tokens", type=int, default=384)
+    parser.add_argument("--results-file", type=str, default=None, help="Optional custom JSONL output path.")
     parser.add_argument("--force-fp32", action="store_true")
     parser.add_argument("--force-rerun", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -449,6 +473,7 @@ def main() -> None:
         checkpoint_path=Path(args.checkpoint),
         subset_500=args.subset_500,
         t2_max_new_tokens=args.t2_max_new_tokens,
+        results_jsonl=Path(args.results_file) if args.results_file else None,
         seed=args.seed,
         force_fp32=args.force_fp32,
         force_rerun=args.force_rerun,

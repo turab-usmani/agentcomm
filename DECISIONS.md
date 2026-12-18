@@ -53,3 +53,17 @@ Every gate decision (**GO / FIX / PIVOT / STOP**) and plan deviation is recorded
   2. Enable **Anti-Ignore Separation Loss (`--sep-loss-weight 0.2`)** so the receiver cannot ignore sample-specific latents.
   3. Increase optimization budget for prefix/KV tuning: `lr = 3e-4`, `5 epochs` on T1 (~30 min on L4) and `8 epochs` on T2 (~45 min on L4).
 - **Hard Deadline Rule:** Re-evaluate Gate 1 immediately after Variant B + $\mathcal{L}_{\text{sep}}$ results. If `NormGain >= 0.5` and `X1 Gap >= 10 pts` are not reached by **Dec 19, 2026**, pivot primary target to ICLR 2027 Workshop (Feb 1 AoE).
+
+---
+
+## 2026-12-18 — Gate 1 (Attempt 2, Variant B + $\mathcal{L}_{\text{sep}}$): **FAIL → RECOMMEND PIVOT (ICLR 2027 Workshop)**
+
+- **Numeric outcome vs. Gate 1 criteria (`NormGain >= 0.50` AND `X1 Gap >= 10 pts` on T1 & T2):**
+  - Attempt 1 (Variant A): best `NormGain = 0.079` (`X1 Gap = +7.0 pts`) on `t1_N4`, `0.008` (`+1.3 pts`) on `t2`.
+  - Attempt 2 (Variant B + `sep=0.2`, `lr=3e-4`, 5 ep T1 / 8 ep T2): `NormGain = 0.007` (`X1 Gap = +0.0 pts`, `X2 = 0.0%`) on `t1_N4`; `NormGain = -0.006` (`X1 Gap = +0.3 pts`, `NumRec = 16.0%`) on `t2`.
+- **Diagnostic interpretation:**
+  1. Variant B's `X2 = 0.0%` vs `C3 = X1 = 2.6%` and frozen `NormRatio = 1.00` indicate that injecting full-norm (`1.0 × kv_mean_norm`) random KV vectors into all 28 layers at step 0 disrupted frozen attention, causing the optimizer to collapse the prefix into a sample-independent constant rather than encoding content.
+  2. More broadly, end-to-end training of a compressed ($M=16$) query-unaware bottleneck into a **100% frozen** receiver without receiver adaptation or reconstruction pretraining fails private-evidence transfer — consistent with *LatentCommBench* (`arXiv:2612.03355`).
+- **Recommendation (awaiting researcher confirmation):**
+  - **PIVOT** primary target from ICML 2027 (Jan 14 abstract) to **ICLR 2027 Workshop (Feb 1, 2027 AoE)** + NeurIPS/ARR full paper (per Section 6 Hard Dec 19 rule).
+  - Optionally run one fast 45-min `t1_N4` diagnostic (zero-gated Variant B vs. lightweight receiver LoRA `r=8`) to separate *initialization bug* from *frozen-receiver impossibility* before locking the workshop/NeurIPS framing.
